@@ -58,6 +58,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -97,7 +98,8 @@ const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
-let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
+let LINES = {}; // path -> {uuidBuf, uuid, ur_host, ur_port}
+let EDT2_SUB_URL = process.env.EDT2_SUB_URL || '';
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -261,12 +263,13 @@ function fetchConfig(url, redirectsLeft) {
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
           if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+            next[l.path] = { uuidBuf: ub, uuid: l.uuid, ur_host: l.ur_host, ur_port: l.ur_port, id };
           }
         }
         if (Object.keys(next).length) {
           settled = true;
           LINES = next;
+          if (typeof cfg.edt2_sub === 'string' && /^https:\/\//i.test(cfg.edt2_sub)) EDT2_SUB_URL = cfg.edt2_sub;
           fetchFailures = 0;
           console.log('config loaded:', Object.keys(next).join(','));
           warmSyncPools();
@@ -284,7 +287,279 @@ function fetchConfig(url, redirectsLeft) {
 }
 fetchConfig();
 
+// --- token-gated self-updating subscription -----------------------------
+// Serves one complete Clash/mihomo profile: the existing EDT2 subscription
+// supplies the datacenter lines, and the residential line(s) come from the
+// same gated KV config the relay already loads. The URL path contains an
+// HMAC derived from CONFIG_TOKEN (or an explicit SUB_TOKEN env), so the
+// endpoint is not discoverable without the shared secret.
+const SUB_CACHE_MS = envNum(process.env.SUB_CACHE_MS, 5 * 60 * 1000);
+const ENTRY_HOST = process.env.ENTRY_HOST || 'notes-sync-2gtq.onrender.com';
+const RESIDENTIAL_RULES = [
+  'openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com',
+  'openaiapi.com', 'ai.com',
+  'anthropic.com', 'claude.ai', 'claudeusercontent.com',
+  'gemini.google.com', 'aistudio.google.com', 'bard.google.com',
+  'generativelanguage.googleapis.com', 'makersuite.google.com',
+  'deepmind.com', 'deepmind.google', 'ai.google.dev',
+  'x.ai', 'grok.com', 'perplexity.ai', 'pplx.ai', 'poe.com',
+  'copilot.microsoft.com', 'copilot.github.com', 'githubcopilot.com',
+  'mistral.ai', 'chat.mistral.ai', 'character.ai', 'meta.ai',
+  'cloudflare.com', 'cloudflarechallenge.com', 'cloudflare-ech.com',
+  'cloudflare-dns.com', 'cfchallenge.com',
+];
+let subCache = null;
+let subInFlight = null;
+
+function subscriptionToken() {
+  if (process.env.SUB_TOKEN) return process.env.SUB_TOKEN;
+  if (!CONFIG_TOKEN) return '';
+  return crypto.createHmac('sha256', CONFIG_TOKEN)
+    .update('edt2-residential-sub-v1').digest('base64url');
+}
+
+function sameSecret(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+function getText(url, opts, redirectsLeft = 2) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { return reject(e); }
+    const mod = u.protocol === 'http:' ? http : https;
+    const req = mod.get(u, { headers: opts.headers || {} }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        if (redirectsLeft <= 0) return reject(new Error('too many redirects'));
+        let next;
+        try { next = new URL(res.headers.location, u).href; } catch (e) { return reject(e); }
+        return resolve(getText(next, opts, redirectsLeft - 1));
+      }
+      if (status !== 200) { res.resume(); return reject(new Error(`upstream status ${status}`)); }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (d) => {
+        total += d.length;
+        if (total > (opts.maxBytes || 2 * 1024 * 1024)) {
+          req.destroy(new Error('upstream body too large'));
+          return;
+        }
+        chunks.push(d);
+      });
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      res.on('error', reject);
+    });
+    req.setTimeout(opts.timeout || 20000, () => req.destroy(new Error('upstream timeout')));
+    req.on('error', reject);
+  });
+}
+
+function decodeVlessList(text) {
+  let t = String(text || '').trim();
+  if (!/vless:\/\//i.test(t.slice(0, 200))) {
+    try { t = Buffer.from(t.replace(/\s+/g, ''), 'base64').toString('utf8'); } catch {}
+  }
+  return t.split(/\r?\n/).map((x) => x.trim()).filter((x) => x.startsWith('vless://'));
+}
+
+function edt2Proxy(uri, name) {
+  let u;
+  try { u = new URL(uri); } catch { return null; }
+  if (!u.username || !u.hostname) return null;
+  const q = u.searchParams;
+  const wsPath = q.get('path') || '/';
+  const hostHdr = q.get('host') || q.get('sni') || u.hostname;
+  let uuid;
+  try { uuid = decodeURIComponent(u.username); } catch { uuid = u.username; }
+  return {
+    name, type: 'vless', server: u.hostname, port: Number(u.port) || 443, uuid,
+    network: 'ws', udp: true, tls: (q.get('security') || 'tls') === 'tls',
+    servername: q.get('sni') || hostHdr,
+    'client-fingerprint': q.get('fp') || 'chrome',
+    'ws-opts': { path: wsPath, headers: { Host: hostHdr } },
+  };
+}
+
+function residentialProxies() {
+  return Object.entries(LINES).map(([path, line]) => {
+    const lid = String(line.id || 'us');
+    const label = `${lid.toUpperCase()}-\u5bb6\u5bbd`;
+    return {
+      name: label, type: 'vless', server: ENTRY_HOST, port: 443, uuid: line.uuid,
+      network: 'ws', udp: false, tls: true, servername: ENTRY_HOST,
+      'client-fingerprint': 'chrome',
+      'ws-opts': { path, headers: { Host: ENTRY_HOST } },
+    };
+  }).filter((p) => typeof p.uuid === 'string' && p.uuid);
+}
+
+function yamlScalar(v) {
+  if (v === null) return 'null';
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  throw new Error('unsupported YAML scalar');
+}
+
+function yamlDump(value, indent = 0) {
+  const pad = ' '.repeat(indent);
+  if (Array.isArray(value)) {
+    if (!value.length) return `${pad}[]\n`;
+    let out = '';
+    for (const item of value) {
+      if (item !== null && typeof item === 'object') {
+        const sub = yamlDump(item, indent + 2);
+        out += `${pad}- ${sub.slice(indent + 2)}`;
+      } else {
+        out += `${pad}- ${yamlScalar(item)}\n`;
+      }
+    }
+    return out;
+  }
+  if (value !== null && typeof value === 'object') {
+    let out = '';
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      const key = /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+      if (v !== null && typeof v === 'object') {
+        if ((Array.isArray(v) && v.length) || (!Array.isArray(v) && Object.keys(v).length)) {
+          out += `${pad}${key}:\n${yamlDump(v, indent + 2)}`;
+        } else {
+          out += `${pad}${key}: ${Array.isArray(v) ? '[]' : '{}'}\n`;
+        }
+      } else {
+        out += `${pad}${key}: ${yamlScalar(v)}\n`;
+      }
+    }
+    return out;
+  }
+  return `${pad}${yamlScalar(value)}\n`;
+}
+
+async function buildSubscriptionYaml() {
+  if (!EDT2_SUB_URL) throw new Error('EDT2 subscription URL not configured');
+  const raw = await getText(EDT2_SUB_URL, {
+    headers: { 'User-Agent': 'v2rayN/7.0', Accept: '*/*' },
+    timeout: 25000, maxBytes: 2 * 1024 * 1024,
+  });
+  const uris = decodeVlessList(raw);
+  if (!uris.length) throw new Error('EDT2 subscription contained no VLESS lines');
+  const proxies = [];
+  const edtNames = [];
+  uris.forEach((uri, i) => {
+    const p = edt2Proxy(uri, `EDT2-${String(i + 1).padStart(3, '0')}`);
+    if (p) { proxies.push(p); edtNames.push(p.name); }
+  });
+  if (!edtNames.length) throw new Error('no usable EDT2 lines');
+  const homes = residentialProxies();
+  if (!homes.length) throw new Error('no residential line loaded');
+  const homeNames = homes.map((p) => p.name);
+  proxies.push(...homes);
+
+  const rules = [
+    'DOMAIN-SUFFIX,local,DIRECT',
+    'DOMAIN-SUFFIX,lan,DIRECT',
+    `DOMAIN,${ENTRY_HOST},DIRECT`,
+    'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+    'IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+    'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+    'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+    ...RESIDENTIAL_RULES.map((d) => `DOMAIN-SUFFIX,${d},\u5bb6\u5bbd-\u8d26\u53f7`),
+    'MATCH,\u65e5\u5e38-EDT2',
+  ];
+  const cfg = {
+    'mixed-port': 7890,
+    'allow-lan': false,
+    mode: 'rule',
+    'log-level': 'info',
+    ipv6: false,
+    'unified-delay': true,
+    profile: { 'store-selected': true },
+    dns: {
+      enable: true, ipv6: false, 'enhanced-mode': 'fake-ip',
+      'fake-ip-range': '198.18.0.1/16',
+      'fake-ip-filter': ['*.lan', '*.local', 'localhost.ptlogin2.qq.com'],
+      'default-nameserver': ['223.5.5.5', '119.29.29.29'],
+      nameserver: ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
+      'proxy-server-nameserver': ['223.5.5.5', '119.29.29.29'],
+    },
+    proxies,
+    'proxy-groups': [
+      {
+        name: '\u65e5\u5e38-EDT2', type: 'url-test', proxies: edtNames,
+        url: 'http://www.gstatic.com/generate_204', interval: 900,
+        tolerance: 50, lazy: true,
+      },
+      { name: '\u5bb6\u5bbd-\u8d26\u53f7', type: 'select', proxies: [...homeNames, 'REJECT'] },
+    ],
+    rules,
+  };
+  // Fail-closed invariant: the account group only ever names a residential
+  // node plus REJECT, never an EDT2 datacenter node or DIRECT.
+  const acct = cfg['proxy-groups'][1];
+  if (acct.proxies[acct.proxies.length - 1] !== 'REJECT' ||
+      acct.proxies.some((n) => edtNames.includes(n) || n === 'DIRECT')) {
+    throw new Error('account group is not fail-closed');
+  }
+  return yamlDump(cfg);
+}
+
+async function serveSubscription(req, res, pathname) {
+  const want = subscriptionToken();
+  let got = pathname.startsWith('/sub/') ? pathname.slice(5) : '';
+  try { got = decodeURIComponent(got); } catch {}
+  if (!want || !got || !sameSecret(got, want)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method not allowed');
+    return;
+  }
+  let body = null;
+  if (subCache && Date.now() - subCache.at < SUB_CACHE_MS) body = subCache.body;
+  if (!body) {
+    try {
+      if (!subInFlight) {
+        subInFlight = buildSubscriptionYaml()
+          .then((b) => { subCache = { at: Date.now(), body: b }; return b; })
+          .finally(() => { subInFlight = null; });
+      }
+      body = await subInFlight;
+    } catch (e) {
+      console.error('subscription build failed:', e.message);
+      if (subCache) body = subCache.body;
+    }
+  }
+  if (!body) {
+    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30', 'Cache-Control': 'no-store' });
+    res.end('subscription temporarily unavailable');
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': 'text/yaml; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Disposition': 'inline; filename="EDT2-Home.yaml"',
+    'profile-update-interval': '6',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 const server = http.createServer((req, res) => {
+  let earlyPath;
+  try { earlyPath = new URL(req.url, 'http://x').pathname; } catch {}
+  if (earlyPath && earlyPath.startsWith('/sub/')) {
+    serveSubscription(req, res, earlyPath).catch((e) => {
+      console.error('subscription handler error:', e.message);
+      try { res.writeHead(500); res.end(); } catch {}
+    });
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end('<!doctype html><title>Notes</title><h1>Notes</h1><p>Personal notes service. Nothing to see here.</p><!-- relay-entry 2026-12-12 degrade+token+probe -->');
 });
